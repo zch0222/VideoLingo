@@ -446,7 +446,12 @@ def test_r20_kill_emits_terminal_status_and_artifacts_before_end(tmp_path: Path)
     stopped = [frame for frame in statuses if frame["data"].get("state") == "stopped"]
     assert stopped
     assert stopped[-1]["data"]["active"] is False
-    assert "output/artifact.txt" in stopped[-1]["data"]["artifacts"]
+    assert any(
+        item["name"] == "artifact.txt"
+        and item["kind"] == "log"
+        and item["size_bytes"] >= 0
+        for item in stopped[-1]["data"]["artifacts"]
+    )
     assert frames[-1]["data"]["final_state"] == "stopped"
 
 
@@ -577,14 +582,19 @@ def test_r21_finish_rescans_output_and_republishes_terminal_status(tmp_path: Pat
     runner.final_state = "error"
     runner.state = "error"
     runner._terminal_status_emitted = True
-    runner._last_persisted_terminal_snapshot = ("error", (), "null")
+    runner._last_persisted_terminal_snapshot = ("error", "[]", "null")
     (task_dir / "output/late.txt").write_text("late", encoding="utf-8")
     runner._finish()
     frames = hub.frames_since()
     assert frames[-1]["event"] == "end"
     statuses = [frame for frame in frames if frame["event"] == "status"]
     assert statuses[-1]["data"]["artifacts"]
-    assert "output/late.txt" in statuses[-1]["data"]["artifacts"]
+    assert any(
+        item["name"] == "late.txt"
+        and item["kind"] == "log"
+        and item["size_bytes"] >= 0
+        for item in statuses[-1]["data"]["artifacts"]
+    )
 
 
 def test_r15_condition_wait_claims_paused_after_is_set_clear_race() -> None:
@@ -701,3 +711,66 @@ def test_r3_new_timeout_marks_stop_requested_and_killpg_before_reap(
     assert result.state == "stopped"
     assert runner._stop_requested is True
     assert calls == [False]
+
+
+def test_r24_internal_checkpoint_kinds_never_leak_to_public_events(
+    tmp_path: Path,
+) -> None:
+    task_dir = make_workspace(tmp_path)
+    hub = LogHub(task_dir)
+    runner = _runner(task_dir, log_hub=hub, spec=_spec(task_dir, attempt="a1"))
+    runner._dispatch(
+        {"event": "checkpoint", "data": {"kind": "published", "message": "published"}}
+    )
+    runner._dispatch(
+        {"event": "checkpoint", "data": {"kind": "quarantine", "message": "quarantine"}}
+    )
+    runner._dispatch(
+        {"event": "checkpoint", "data": {"kind": "terminology", "message": "术语审核"}}
+    )
+    runner._dispatch(
+        {"event": "checkpoint", "data": {"kind": "user", "message": "用户检查点"}}
+    )
+    frames = hub.frames_since()
+    checkpoints = [frame for frame in frames if frame["event"] == "checkpoint"]
+    assert [frame["data"]["kind"] for frame in checkpoints] == [
+        "terminology",
+        "user",
+    ]
+    assert all(frame["data"]["message"] for frame in checkpoints)
+    terminal_text = "\n".join(
+        frame["data"]["chunk"] for frame in frames if frame["event"] == "terminal"
+    )
+    assert "[checkpoint:published]" in terminal_text
+    assert "[checkpoint:quarantine]" in terminal_text
+    assert not any(
+        frame["data"].get("kind") in {"published", "quarantine"}
+        for frame in checkpoints
+    )
+
+
+def test_r22_on_final_failure_raises_and_never_publishes_end(tmp_path: Path) -> None:
+    task_dir = make_workspace(tmp_path)
+    hub = LogHub(task_dir)
+    calls: list[tuple[str, list[dict], dict | None]] = []
+
+    def failing_on_final(state, artifacts, error):
+        calls.append((state, list(artifacts), error))
+        raise OSError("disk full")
+
+    runner = _runner(
+        task_dir,
+        log_hub=hub,
+        spec=_spec(task_dir, attempt="a1"),
+        on_final=failing_on_final,
+    )
+    runner._proc = _FakeProc()
+    runner.final_state = "completed"
+    runner.state = "completed"
+    with pytest.raises(OSError):
+        runner.wait(10)
+    assert calls and calls[0][0] == "completed"
+    frames = hub.frames_since()
+    assert frames
+    assert all(frame["event"] != "end" for frame in frames)
+    assert runner._finished is True

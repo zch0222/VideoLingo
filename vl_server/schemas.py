@@ -28,6 +28,7 @@ __all__ = [
     "ErrorDetail",
     "ErrorResponse",
     "error_response",
+    "normalize_error_detail",
     "TaskState",
     "InputState",
     "PauseState",
@@ -51,6 +52,14 @@ __all__ = [
     "CreateTaskRequest",
     "CreateTaskResponse",
     "TaskStatusOut",
+    "UploadInitRequest",
+    "UploadRangeOut",
+    "UploadInitResponse",
+    "UploadChunkResponse",
+    "UrlInputRequest",
+    "LocalInputRequest",
+    "RunTaskRequest",
+    "RunTaskResponse",
     "SnapshotData",
     "SnapshotFrame",
     "ContentEventRecord",
@@ -201,6 +210,30 @@ def error_response(
     return ErrorResponse(
         detail=ErrorDetail(code=error_code, message=message, retryable=retryable, extra=dict(extra))
     )
+
+
+#: Internal worker/runner failure codes are mapped into the frozen business
+#: catalog; the original code is preserved in ``extra.worker_code``.  A
+#: pipeline step that cannot be verified must stop automatic recovery, which
+#: is exactly the documented ``CHECKPOINT_INVALID`` outcome.
+def normalize_error_detail(detail: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(detail, Mapping):
+        return None
+    raw_code = str(detail.get("code") or "")
+    valid = {item.value for item in ErrorCode}
+    extra = dict(detail.get("extra") or {})
+    if raw_code in valid:
+        code = raw_code
+    else:
+        code = ErrorCode.CHECKPOINT_INVALID.value
+        if raw_code:
+            extra.setdefault("worker_code", raw_code)
+    return {
+        "code": code,
+        "message": str(detail.get("message") or ""),
+        "retryable": bool(detail.get("retryable", False)),
+        "extra": extra,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +552,173 @@ class TaskStatusOut(BaseModel):
     created_at: float = Field(ge=0)
     updated_at: float = Field(ge=0)
     finished_at: float | None = Field(default=None, ge=0)
+
+
+# ---------------------------------------------------------------------------
+# Upload, URL/local input and execution control (API spec §2.4–§2.5)
+# ---------------------------------------------------------------------------
+
+
+class UploadRangeOut(BaseModel):
+    """One received byte range; ``end`` is exclusive."""
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "UploadRangeOut":
+        if self.end <= self.start:
+            raise ValueError("received range 的 end 必须大于 start")
+        return self
+
+
+class UploadInitRequest(BaseModel):
+    """``POST /tasks/{task_id}/upload/init``; unknown keys are a 422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    upload_id: str
+    filename: str
+    kind: Literal["media", "subtitle", "cookies"]
+    total_bytes: int = Field(ge=0)
+    sha256: str
+    chunk_size: int | None = Field(default=None, ge=1, le=64 * 1024 * 1024)
+
+    @field_validator("upload_id")
+    @classmethod
+    def _uuid(cls, value: str) -> str:
+        if not UUID_PATTERN.fullmatch(value):
+            raise ValueError("必须是 UUID 字符串")
+        return value
+
+    @field_validator("filename")
+    @classmethod
+    def _filename(cls, value: str) -> str:
+        if not value.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("文件名不能为空或包含控制字符")
+        if len(value) > 512:
+            raise ValueError("文件名过长")
+        return value
+
+    @field_validator("sha256")
+    @classmethod
+    def _sha256(cls, value: str) -> str:
+        if not _SHA256_PATTERN.fullmatch(value):
+            raise ValueError("必须是 64 位十六进制 SHA256 摘要")
+        return value.lower()
+
+
+class UploadInitResponse(BaseModel):
+    upload_id: str
+    chunk_size: int = Field(ge=1)
+    total_bytes: int = Field(ge=0)
+    sha256: str
+    received_ranges: list[UploadRangeOut]
+    bytes_received: int = Field(ge=0)
+    expires_at: float = Field(ge=0)
+    state: Literal["uploading", "ready", "expired", "corrupt"]
+    idempotent_replay: bool
+
+
+class UploadChunkResponse(BaseModel):
+    upload_id: str
+    offset: int = Field(ge=0)
+    bytes_received: int = Field(ge=0)
+    received_ranges: list[UploadRangeOut]
+    complete_eligible: bool
+
+
+class UrlInputRequest(BaseModel):
+    """``POST /tasks/{task_id}/input/url``; unknown keys are a 422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_operation_id: str
+    url: str
+    resolution: str | None = None
+    cookies_upload_id: str | None = None
+    proxy: str | None = None
+
+    @field_validator("input_operation_id")
+    @classmethod
+    def _uuid(cls, value: str) -> str:
+        if not UUID_PATTERN.fullmatch(value):
+            raise ValueError("必须是 UUID 字符串")
+        return value
+
+    @field_validator("cookies_upload_id")
+    @classmethod
+    def _cookies_uuid(cls, value: str | None) -> str | None:
+        if value is not None and not UUID_PATTERN.fullmatch(value):
+            raise ValueError("必须是 UUID 字符串")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str) -> str:
+        if len(value) > 8192 or any(
+            ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value
+        ):
+            raise ValueError("URL 不能包含空白或控制字符")
+        return value
+
+    @field_validator("resolution")
+    @classmethod
+    def _resolution(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if text.lower() == "best":
+            return "best"
+        if re.fullmatch(r"\d{3,4}", text):
+            return text
+        raise ValueError("resolution 仅允许 best 或 3-4 位视频高度")
+
+
+class LocalInputRequest(BaseModel):
+    """``POST /tasks/{task_id}/input/local``; unknown keys are a 422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=4096)
+    kind: Literal["media", "subtitle", "cookies"] = "media"
+    subtitle_path: str | None = None
+    cookies_path: str | None = None
+
+
+class RunTaskRequest(BaseModel):
+    """``POST /tasks/{task_id}/run``; unknown keys are a 422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_attempt_id: str
+    request_hash: str
+    stage: Literal["transcribe", "subtitles", "dubbing", "all"]
+    dubbing: bool = False
+    from_scratch: bool = False
+    config_patch: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("run_attempt_id")
+    @classmethod
+    def _uuid(cls, value: str) -> str:
+        if not UUID_PATTERN.fullmatch(value):
+            raise ValueError("必须是 UUID 字符串")
+        return value
+
+    @field_validator("request_hash")
+    @classmethod
+    def _sha256(cls, value: str) -> str:
+        if not _SHA256_PATTERN.fullmatch(value):
+            raise ValueError("必须是 64 位十六进制 SHA256 摘要")
+        return value.lower()
+
+
+class RunTaskResponse(BaseModel):
+    task_id: str
+    run_attempt_id: str
+    state: TaskState
+    remote_revision: int = Field(ge=0)
+    idempotent_replay: bool
 
 
 class ContentEventRecord(BaseModel):

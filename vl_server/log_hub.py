@@ -534,6 +534,42 @@ class LogHub:
                         continue
 
 
+class LogHubRegistry:
+    """One shared :class:`LogHub` per task directory (worker + SSE subscribers)."""
+
+    def __init__(
+        self,
+        *,
+        secrets: Iterable[str] = (),
+        factory: Callable[..., LogHub] | None = None,
+    ) -> None:
+        self.secrets = tuple(str(item) for item in secrets if item)
+        self._factory = factory
+        self._hubs: dict[str, LogHub] = {}
+        self._lock = threading.Lock()
+
+    def get(self, task_dir: str | os.PathLike[str]) -> LogHub:
+        key = str(Path(task_dir).resolve())
+        with self._lock:
+            hub = self._hubs.get(key)
+            if hub is None:
+                if self._factory is not None:
+                    hub = self._factory(task_dir, secrets=self.secrets)
+                else:
+                    hub = LogHub(task_dir, secrets=self.secrets)
+                self._hubs[key] = hub
+            return hub
+
+    def forget(self, task_dir: str | os.PathLike[str]) -> None:
+        key = str(Path(task_dir).resolve())
+        with self._lock:
+            self._hubs.pop(key, None)
+
+    def forget_all(self) -> None:
+        with self._lock:
+            self._hubs.clear()
+
+
 __all__ = [
     "AttemptEnded",
     "CONTENT_EVENTS",
@@ -541,4 +577,5 @@ __all__ = [
     "Frame",
     "LogHub",
     "LogHubError",
+    "LogHubRegistry",
 ]

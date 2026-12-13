@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from .artifacts_meta import artifact_entries
 from .log_hub import LogHub, LogHubError
 from . import schemas
 
@@ -33,6 +34,8 @@ if os.name == "posix":  # pragma: no branch - platform import
 MAX_SIDEBAND_LINE_BYTES = 1024 * 1024
 _WORKER_MODULE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 _ATTEMPT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+#: Frozen public ``checkpoint.kind`` enum (R24).
+PUBLIC_CHECKPOINT_KINDS = frozenset({"terminology", "translation", "user"})
 
 
 class PTYError(RuntimeError):
@@ -63,6 +66,8 @@ class PTYRunner:
         repo_root: str | os.PathLike[str] | None = None,
         worker_module: str = "vl_server.worker",
         drain_timeout: float = 15.0,
+        revision_source: Any = None,
+        on_final: Any = None,
     ) -> None:
         if not _WORKER_MODULE.match(worker_module):
             raise PTYError(f"非法 worker 模块名：{worker_module!r}")
@@ -74,6 +79,11 @@ class PTYRunner:
         self.python = python or sys.executable
         self.repo_root = Path(repo_root or Path(__file__).resolve().parents[1])
         self.worker_module = worker_module
+        # ``revision_source`` lets the service own ``remote_revision``; the
+        # optional ``on_final`` hook persists the final TaskStatusOut before
+        # the ``end`` frame is written (the T1-5 end barrier).
+        self.revision_source = revision_source
+        self.on_final = on_final
         self.state = "idle"
         self.pause_requested = False
         self.final_state: str | None = None
@@ -98,7 +108,7 @@ class PTYRunner:
         self._artifacts: list[Any] = []
         self._error_detail: dict[str, Any] | None = None
         self._terminal_status_emitted = False
-        self._last_persisted_terminal_snapshot: tuple[str, tuple[Any, ...], str] | None = None
+        self._last_persisted_terminal_snapshot: tuple[str, str, str] | None = None
         self._drain_error = ""
 
     # ---- process setup -----------------------------------------------------
@@ -298,6 +308,8 @@ class PTYRunner:
             return
 
     def _next_revision(self) -> int:
+        if self.revision_source is not None:
+            return int(self.revision_source())
         self._remote_revision += 1
         return self._remote_revision
 
@@ -323,7 +335,7 @@ class PTYRunner:
             self._terminal_status_emitted = True
             self._last_persisted_terminal_snapshot = (
                 state,
-                tuple(self._artifacts),
+                json.dumps(self._artifacts, sort_keys=True, default=str),
                 json.dumps(self._error_detail, sort_keys=True, default=str),
             )
 
@@ -345,18 +357,22 @@ class PTYRunner:
         )
 
     def _emit_checkpoint(self, data: Mapping[str, Any]) -> None:
-        kind = str(data.get("kind") or "published")
-        if kind not in {"terminology", "translation", "quarantine", "published", "review"}:
-            kind = "published"
-        message = str(data.get("message") or data.get("step_id") or "checkpoint")
-        self._append(
-            "checkpoint",
-            {"kind": kind, "message": message, **{
-                key: value
-                for key, value in data.items()
-                if key not in {"kind", "message"}
-            }},
+        kind = str(data.get("kind") or "")
+        message = (
+            str(data.get("message") or data.get("step_id") or "checkpoint")
+            or "checkpoint"
         )
+        extras = {
+            key: value for key, value in data.items() if key not in {"kind", "message"}
+        }
+        if kind in PUBLIC_CHECKPOINT_KINDS:
+            self._append("checkpoint", {"kind": kind, "message": message, **extras})
+            return
+        # R24: internal lifecycle kinds (``published``/``quarantine``/...) must
+        # never leak through the public checkpoint enum.  Keep the raw sideband
+        # record in ``self._events`` and expose a compliant terminal line.
+        label = kind or "unknown"
+        self._append("terminal", {"chunk": f"[checkpoint:{label}] {message}\n"})
 
     def _dispatch(self, payload: Mapping[str, Any]) -> None:
         event = str(payload.get("event") or "")
@@ -416,7 +432,9 @@ class PTYRunner:
         elif event == "artifacts_changed":
             paths = data.get("paths")
             if isinstance(paths, list):
-                self._artifacts = self.log_hub.redact(paths)
+                self._artifacts = self.log_hub.redact(
+                    artifact_entries(self.task_dir, paths)
+                )
                 terminal = self.state in {"completed", "stopped", "error", "interrupted"}
                 self._emit_status(
                     state=self.state if terminal else "running",
@@ -439,16 +457,18 @@ class PTYRunner:
                 message = message.split("Traceback", 1)[0].strip() or "worker error"
             code = str(data.get("code") or "WORKER_FAILED")
             if self._error_detail is None or data.get("code"):
-                self._error_detail = {
-                    "code": code,
-                    "message": message,
-                    "retryable": False,
-                    "extra": {
-                        key: value
-                        for key, value in data.items()
-                        if key not in {"traceback", "code", "message"}
-                    },
-                }
+                self._error_detail = schemas.normalize_error_detail(
+                    {
+                        "code": code,
+                        "message": message,
+                        "retryable": False,
+                        "extra": {
+                            key: value
+                            for key, value in data.items()
+                            if key not in {"traceback", "code", "message"}
+                        },
+                    }
+                )
             self.error = message
             self._emit_status(state="error", active=False, pause_state="none")
         else:
@@ -678,7 +698,7 @@ class PTYRunner:
             for path in sorted(output.rglob("*")):
                 if path.is_file() and not path.is_symlink():
                     paths.append(path.relative_to(self.task_dir).as_posix())
-        return self.log_hub.redact(paths)
+        return self.log_hub.redact(artifact_entries(self.task_dir, paths))
 
     def _finish(self) -> None:
         if self._finished:
@@ -707,7 +727,7 @@ class PTYRunner:
         self._artifacts = self._scan_artifacts()
         signature = (
             str(self.final_state),
-            tuple(self._artifacts),
+            json.dumps(self._artifacts, sort_keys=True, default=str),
             json.dumps(self._error_detail, sort_keys=True, default=str),
         )
         if (
@@ -715,6 +735,18 @@ class PTYRunner:
             or signature != self._last_persisted_terminal_snapshot
         ):
             self._emit_status(state=self.final_state, active=False, pause_state="none")
+        if self.on_final is not None:
+            try:
+                self.on_final(
+                    str(self.final_state),
+                    list(self._artifacts),
+                    dict(self._error_detail) if self._error_detail else None,
+                )
+            except BaseException:
+                # R22: a persistence failure must not be swallowed and must not
+                # publish ``end``; the executor locks the slot for recovery.
+                self._finished = True
+                raise
         try:
             self.log_hub.end_attempt(attempt, self.final_state)
         except LogHubError:

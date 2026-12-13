@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Standalone launcher for the VideoLingo ``vl_server`` API service.
 
-T0-1 only ships the skeleton: this file owns argument parsing, the optional
-admin Token, the "public bind without a Token" safety guard and the virtual
-environment probe.  ``vl_server.app.create_app`` arrives with M1 (T1-1); until
-then a start attempt fails with a clear message instead of running empty.
+The launcher owns argument parsing, the optional admin Token, the "public bind
+without a Token" safety guard, the virtual environment probe and the uvicorn
+process.  ``vl_server.app.create_app`` builds the FastAPI application (health,
+capabilities, tasks, chunked uploads, URL/local input, execution control and
+task SSE).
 
 Only the standard library is imported at the top level, so ``--gen-token`` and
 ``--version`` work before any dependency is installed.
@@ -239,9 +240,8 @@ def _install_hint(root: Path) -> str:
 
 def _print_missing_app_help(exc: BaseException, root: Path) -> None:
     _warn(
-        "VideoLingo API 服务尚不可用：无法导入 vl_server.app。\n"
-        "当前是 T0-1 骨架（vl_server/compat.py 与 vl_server/schemas.py 已就绪），"
-        "FastAPI 应用工厂 vl_server.app.create_app 将在 M1 任务 T1-1 中提供。\n"
+        "VideoLingo API 服务不可用：无法导入 vl_server.app。\n"
+        "请确认在 VideoLingo 仓库根目录运行，且 vl_server 包完整。\n"
         f"{_install_hint(root)}\n"
         f"错误详情：{type(exc).__name__}: {exc}"
     )
@@ -266,7 +266,7 @@ def _is_missing_app(exc: BaseException) -> bool:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="start_vl_server.py",
-        description="VideoLingo 独立 HTTP 服务启动器（T0-1 骨架）",
+        description="VideoLingo 独立 HTTP 服务启动器",
     )
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"监听地址（默认 {DEFAULT_HOST}）")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"监听端口（默认 {DEFAULT_PORT}）")
@@ -283,6 +283,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="显式允许非回环监听且不配置 Token（不推荐）",
     )
     parser.add_argument("--version", action="store_true", help="打印版本后退出")
+    parser.add_argument("--public-mode", action="store_true", help="显式声明公网部署模式")
+    parser.add_argument("--egress-proxy", default=None, help="受控出站代理 URL（公网 URL 下载必需）")
+    parser.add_argument(
+        "--enable-url-download",
+        action="store_true",
+        help="请求启用 URL 下载（公网仍需 egress 验证）",
+    )
+    parser.add_argument(
+        "--disable-url-download",
+        action="store_true",
+        help="显式关闭 URL 下载（优先于 --enable-url-download）",
+    )
+    parser.add_argument(
+        "--allow-server-local-paths",
+        action="store_true",
+        help="允许服务端读取本地路径（公网/鉴权模式默认禁用）",
+    )
+    parser.add_argument("--allow-private-urls", action="store_true", help="允许 URL 访问私网/回环地址")
+    parser.add_argument(
+        "--trusted-proxies",
+        default=None,
+        help="可信反代 IP/CIDR，多个用逗号分隔；仅这些对端可解析 X-Forwarded-For",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="输出更多启动诊断")
     return parser
 
@@ -320,12 +343,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         # Deliberately late: the skeleton must stay importable without FastAPI.
         from vl_server.app import create_app
+        from vl_server.settings import load_settings
     except (ImportError, ModuleNotFoundError) as exc:
         if _is_missing_app(exc):
             _print_missing_app_help(exc, root)
         else:
             _print_dependency_help(exc, root)
         return 3
+
+    try:
+        settings = load_settings(
+            host=args.host,
+            port=args.port,
+            data_dir=data_dir,
+            repo_root=root,
+            cli_tokens=tokens,
+            env={},
+            allow_insecure_no_auth=args.allow_insecure_no_auth,
+            public_mode=True if args.public_mode else None,
+            allow_server_local_paths=True if args.allow_server_local_paths else None,
+            allow_private_urls=args.allow_private_urls,
+            url_download_requested=(
+                False
+                if args.disable_url_download
+                else (True if args.enable_url_download else None)
+            ),
+            egress_proxy_url=args.egress_proxy,
+            trusted_proxies=args.trusted_proxies,
+        )
+    except ValueError as exc:
+        _warn(f"配置错误：{exc}")
+        return 2
 
     try:
         import uvicorn
@@ -337,8 +385,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 3
 
-    app = create_app()
-    uvicorn.run(app, host=args.host, port=args.port)
+    app = create_app(settings=settings)
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        proxy_headers=False,
+    )
     return 0
 
 

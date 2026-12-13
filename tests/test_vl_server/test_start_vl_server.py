@@ -1,8 +1,9 @@
 """Tests for the standalone ``start_vl_server.py`` skeleton.
 
-The process tests only exercise argument parsing, the safety guard and the
-clear "vl_server.app is not implemented yet" failure.  They never bind a port
-and never reach the network.
+The process tests exercise argument parsing, the safety guard and the T0-1
+"no app yet" fallback.  Once ``vl_server.app`` exists, the app-wiring tests use
+an in-process fake ``create_app``/``uvicorn.run`` so they never bind a port or
+reach the network.
 """
 
 from __future__ import annotations
@@ -75,39 +76,80 @@ def test_non_loopback_without_token_is_refused_before_anything_starts(tmp_path):
     assert "vl_server.app" not in combined
 
 
-def test_allow_insecure_no_auth_passes_the_guard_but_reports_the_missing_app(tmp_path):
-    result = _run(
-        "--host", "0.0.0.0", "--allow-insecure-no-auth", "--data-dir", tmp_path / "data"
+def _main_with_fake_server(monkeypatch, argv):
+    import uvicorn
+    import vl_server.app as app_module
+
+    calls = {}
+    monkeypatch.setattr(starter, "_reexec_in_venv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_module, "create_app", lambda settings=None: calls.setdefault("app", settings))
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda app, host, port, proxy_headers=True: calls.update(
+            run=(app, host, port, proxy_headers)
+        ),
     )
-    assert result.returncode == 3
-    assert "安全护栏" not in result.stderr
-    assert "--allow-insecure-no-auth" in result.stderr  # the explicit warning
-    assert "vl_server.app" in result.stderr
-    assert "M1" in result.stderr
-    assert "T1-1" in result.stderr
-    assert "Uvicorn running" not in _combined(result)
+    return starter.main(argv), calls
 
 
-def test_server_json_tokens_pass_the_guard_and_still_report_the_missing_app(tmp_path):
+def test_allow_insecure_no_auth_reaches_app_factory(tmp_path, monkeypatch, capsys):
+    rc, calls = _main_with_fake_server(
+        monkeypatch,
+        ["--host", "0.0.0.0", "--allow-insecure-no-auth", "--data-dir", str(tmp_path / "data")],
+    )
+    assert rc == 0
+    assert "--allow-insecure-no-auth" in capsys.readouterr().err
+    assert calls["run"][1:] == ("0.0.0.0", 8000, False)
+    assert calls["app"].public_mode is True
+
+
+def test_server_json_tokens_reach_app_factory(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     (data_dir / "server.json").write_text(
         json.dumps({"auth": {"tokens": ["x" * 43]}}), encoding="utf-8"
     )
-    result = _run("--host", "0.0.0.0", "--data-dir", data_dir)
-    assert result.returncode == 3
-    assert "安全护栏" not in result.stderr
-    assert "vl_server.app" in result.stderr
-    assert "T1-1" in result.stderr
-
-
-def test_cli_token_passes_the_guard(tmp_path):
-    result = _run(
-        "--host", "0.0.0.0", "--api-token", "y" * 43, "--data-dir", tmp_path / "data"
+    rc, calls = _main_with_fake_server(
+        monkeypatch, ["--host", "0.0.0.0", "--data-dir", str(data_dir)]
     )
-    assert result.returncode == 3
-    assert "安全护栏" not in result.stderr
-    assert "vl_server.app" in result.stderr
+    assert rc == 0
+    assert calls["app"].tokens == ("x" * 43,)
+    assert calls["app"].public_mode is True
+
+
+def test_cli_token_reaches_app_factory(tmp_path, monkeypatch):
+    rc, calls = _main_with_fake_server(
+        monkeypatch,
+        [
+            "--host",
+            "0.0.0.0",
+            "--api-token",
+            "y" * 43,
+            "--data-dir",
+            str(tmp_path / "data"),
+        ],
+    )
+    assert rc == 0
+    assert calls["app"].tokens == ("y" * 43,)
+    assert calls["app"].public_mode is True
+
+def test_disable_url_download_wins_over_enable(tmp_path, monkeypatch):
+    rc, calls = _main_with_fake_server(
+        monkeypatch,
+        [
+            "--host",
+            "127.0.0.1",
+            "--api-token",
+            "z" * 43,
+            "--enable-url-download",
+            "--disable-url-download",
+            "--data-dir",
+            str(tmp_path / "data"),
+        ],
+    )
+    assert rc == 0
+    assert calls["app"].url_download_requested is False
 
 
 def test_version_prints_without_dependencies():
