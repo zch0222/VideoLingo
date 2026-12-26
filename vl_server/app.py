@@ -19,10 +19,12 @@ from .config_service import ConfigService
 from .executor import TaskExecutor
 from .locks import TaskOperationLocks
 from .log_hub import LogHubRegistry
+from .review_service import ReviewService
 from .routes import (
     config_router,
     events_router,
     health_router,
+    review_router,
     tasks_router,
     terms_router,
     upload_router,
@@ -137,6 +139,7 @@ def create_app(
         clock=clock,
         repo_root=repo_root,
     )
+    review_service = ReviewService(store, clock=clock)
     runtime_secrets: tuple[str, ...] = secrets
 
     @asynccontextmanager
@@ -176,6 +179,7 @@ def create_app(
     app.state.log_hubs = hubs
     app.state.config_service = config_service
     app.state.terms_service = terms_service
+    app.state.review_service = review_service
     app.state.runtime_secrets = runtime_secrets
     app.state.sse_tracker = SseConnectionTracker(
         settings.max_sse_connections_per_task,
@@ -188,6 +192,7 @@ def create_app(
     app.include_router(terms_router)
     app.include_router(tasks_router)
     app.include_router(upload_router)
+    app.include_router(review_router)
     app.include_router(events_router)
 
     @app.exception_handler(VlApiError)

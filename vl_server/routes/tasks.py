@@ -106,6 +106,9 @@ def delete_task(task_id: str, request: Request) -> Response:
         ) from None
     request.app.state.log_hubs.forget(directory)
     locks.forget(task_id)
+    review_service = getattr(request.app.state, "review_service", None)
+    if review_service is not None:
+        review_service.forget(task_id)
     return Response(status_code=204)
 
 

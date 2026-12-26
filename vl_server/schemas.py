@@ -60,6 +60,9 @@ __all__ = [
     "MaiDetectRegionRequest",
     "TtsShareKeyRequest",
     "FishAudioParseVoiceRequest",
+    "ReviewTerminologyPutRequest",
+    "ReviewTranslationItem",
+    "ReviewTranslationPutRequest",
     "UploadInitRequest",
     "UploadRangeOut",
     "UploadInitResponse",
@@ -508,6 +511,31 @@ class FishAudioParseVoiceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     voice_input: str = Field(min_length=1, max_length=2048, pattern=r"^[^\x00-\x1f\x7f]+$")
+
+
+class ReviewTerminologyPutRequest(BaseModel):
+    """``PUT /tasks/{task_id}/review/terminology`` body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_revision: int = Field(ge=0)
+    terms: list[TermIn]
+
+
+class ReviewTranslationItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    Source: str
+    Translation: str
+
+
+class ReviewTranslationPutRequest(BaseModel):
+    """``PUT /tasks/{task_id}/review/translation`` body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_revision: int = Field(ge=0)
+    items: list[ReviewTranslationItem]
 
 
 class DeviceSlotOut(BaseModel):

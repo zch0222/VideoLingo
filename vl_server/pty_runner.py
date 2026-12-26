@@ -414,9 +414,10 @@ class PTYRunner:
             )
             if review:
                 kind = "checkpoint"
+                lowered_message = message.lower()
                 checkpoint_kind = (
                     "terminology"
-                    if "TERMINOLOGY" in message or "术语" in message
+                    if "terminology" in lowered_message or "术语" in message
                     else "translation"
                 )
                 self._append(
