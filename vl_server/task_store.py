@@ -661,6 +661,18 @@ class TaskStore:
         with self._lock:
             return self._load_meta(str(task_id))
 
+    def all_metas(self) -> list[dict[str, Any]]:
+        """Every readable task meta snapshot (used for startup reconciliation)."""
+        with self._lock:
+            task_ids = list(dict.fromkeys(self._index.values()))
+        result: list[dict[str, Any]] = []
+        for task_id in task_ids:
+            try:
+                result.append(self._load_meta(task_id))
+            except Exception:
+                continue
+        return result
+
     def list(
         self,
         *,
