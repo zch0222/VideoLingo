@@ -236,6 +236,9 @@ class UploadService:
 
     # ---- helpers -----------------------------------------------------------
 
+    def update_secrets(self, secrets: Iterable[str]) -> None:
+        self.secrets = tuple(str(item) for item in secrets if item)
+
     @contextmanager
     def _task_lock(self, task_id: str, *, wait: bool = False) -> Iterator[None]:
         try:

@@ -15,21 +15,29 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .auth import AuthRateLimiter, TokenVerifier, VlApiError, extract_request_token
+from .config_service import ConfigService
 from .executor import TaskExecutor
 from .locks import TaskOperationLocks
 from .log_hub import LogHubRegistry
-from .routes import events_router, health_router, tasks_router, upload_router
+from .routes import (
+    config_router,
+    events_router,
+    health_router,
+    tasks_router,
+    terms_router,
+    upload_router,
+)
 from .routes.events import SseConnectionTracker
 from .schemas import ErrorCode, error_response
 from .settings import (
     EgressVerifier,
     ServerSettings,
-    collect_config_secrets,
     load_settings,
     redact_secrets,
     validate_settings,
 )
 from .task_store import TaskStore
+from .terms_service import TermsService
 from .upload_service import UploadService
 
 
@@ -48,7 +56,8 @@ def _redact_value(value: Any, secrets: tuple[str, ...]) -> Any:
 
 def _active_secrets(request: Request, verifier: TokenVerifier) -> tuple[str, ...]:
     token, _present = extract_request_token(request)
-    return tuple(verifier.raw_secrets()) + ((token,) if token else ())
+    runtime = tuple(getattr(request.app.state, "runtime_secrets", ()) or ())
+    return runtime + tuple(verifier.raw_secrets()) + ((token,) if token else ())
 
 
 def _error_json(
@@ -66,26 +75,6 @@ def _error_json(
         **_redact_value(dict(extra or {}), secrets),
     )
     return response.model_dump(mode="json")
-
-
-def _snapshot_provider(path: Path) -> Callable[[], str]:
-    def _read() -> str:
-        try:
-            return path.read_text(encoding="utf-8")
-        except OSError:
-            return ""
-
-    return _read
-
-
-def _terms_provider(path: Path) -> Callable[[], bytes | None]:
-    def _read() -> bytes | None:
-        try:
-            return path.read_bytes()
-        except OSError:
-            return None
-
-    return _read
 
 
 def create_app(
@@ -113,15 +102,18 @@ def create_app(
     )
     docs_enabled = not verifier.auth_required
     repo_root = Path(settings.repo_root).resolve()
-    config_path = repo_root / "config.yaml"
-    secrets = tuple(verifier.raw_secrets()) + collect_config_secrets(config_path)
+    config_service = ConfigService(
+        repo_root, settings.data_dir, settings, clock=clock
+    )
+    terms_service = TermsService(repo_root, lock=config_service.lock)
+    secrets = tuple(verifier.raw_secrets()) + config_service.current_secrets()
     store = TaskStore(
         settings.data_dir,
         instance_id=settings.instance_id,
         server_boot_id=settings.server_boot_id,
         clock=clock,
-        config_snapshot=_snapshot_provider(config_path),
-        terms_snapshot=_terms_provider(repo_root / "custom_terms.xlsx"),
+        config_snapshot=config_service.read_snapshot_text,
+        terms_snapshot=terms_service.read_bytes,
         repo_root=repo_root,
     )
     store.recover_on_startup(secrets=secrets)
@@ -145,6 +137,7 @@ def create_app(
         clock=clock,
         repo_root=repo_root,
     )
+    runtime_secrets: tuple[str, ...] = secrets
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -163,6 +156,17 @@ def create_app(
         openapi_url="/openapi.json" if docs_enabled else None,
         lifespan=_lifespan,
     )
+
+    def _on_config_secrets(config_secrets: tuple[str, ...]) -> None:
+        nonlocal runtime_secrets
+        runtime_secrets = tuple(verifier.raw_secrets()) + tuple(config_secrets)
+        app.state.runtime_secrets = runtime_secrets
+        hubs.update_secrets(runtime_secrets)
+        executor.update_secrets(runtime_secrets)
+        uploads.update_secrets(runtime_secrets)
+
+    config_service.set_secrets_listener(_on_config_secrets)
+
     app.state.settings = settings
     app.state.token_verifier = verifier
     app.state.rate_limiter = rate_limiter
@@ -170,13 +174,18 @@ def create_app(
     app.state.upload_service = uploads
     app.state.task_executor = executor
     app.state.log_hubs = hubs
+    app.state.config_service = config_service
+    app.state.terms_service = terms_service
+    app.state.runtime_secrets = runtime_secrets
     app.state.sse_tracker = SseConnectionTracker(
         settings.max_sse_connections_per_task,
         settings.max_sse_connections_total,
     )
-    app.state.config_snapshot = _snapshot_provider(config_path)
-    app.state.terms_snapshot = _terms_provider(repo_root / "custom_terms.xlsx")
+    app.state.config_snapshot = config_service.read_snapshot_text
+    app.state.terms_snapshot = terms_service.read_bytes
     app.include_router(health_router)
+    app.include_router(config_router)
+    app.include_router(terms_router)
     app.include_router(tasks_router)
     app.include_router(upload_router)
     app.include_router(events_router)

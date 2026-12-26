@@ -23,10 +23,21 @@ def create_task(
     payload: schemas.CreateTaskRequest, request: Request, response: Response
 ) -> schemas.CreateTaskResponse:
     store = _store(request)
+    config_service = getattr(request.app.state, "config_service", None)
+    terms_service = getattr(request.app.state, "terms_service", None)
+    if config_service is not None and terms_service is not None:
+        # Cloning a task snapshots config + terms under the same global lock
+        # used by config/terms writers (API spec §2.2).
+        with config_service.lock:
+            config_text = config_service.read_snapshot_text()
+            terms_bytes = terms_service.read_bytes()
+    else:
+        config_text = request.app.state.config_snapshot()
+        terms_bytes = request.app.state.terms_snapshot()
     meta, replay = store.create(
         payload,
-        config_text=request.app.state.config_snapshot(),
-        terms_bytes=request.app.state.terms_snapshot(),
+        config_text=config_text,
+        terms_bytes=terms_bytes,
     )
     response.status_code = 200 if replay else 201
     return schemas.CreateTaskResponse(

@@ -130,6 +130,9 @@ class TaskExecutor:
         with self._guard:
             return len(self._runs)
 
+    def update_secrets(self, secrets: Iterable[str]) -> None:
+        self.secrets = tuple(str(item) for item in secrets if item)
+
     def run_of(self, task_id: str) -> _ActiveRun | None:
         with self._guard:
             return self._runs.get(task_id)

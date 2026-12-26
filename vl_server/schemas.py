@@ -52,6 +52,14 @@ __all__ = [
     "CreateTaskRequest",
     "CreateTaskResponse",
     "TaskStatusOut",
+    "SecretMetaOut",
+    "ConfigOut",
+    "ConfigUpdateRequest",
+    "LlmProbeRequest",
+    "LlmCheckRequest",
+    "MaiDetectRegionRequest",
+    "TtsShareKeyRequest",
+    "FishAudioParseVoiceRequest",
     "UploadInitRequest",
     "UploadRangeOut",
     "UploadInitResponse",
@@ -390,6 +398,116 @@ class ArtifactOut(BaseModel):
     mtime: float | None = None
     is_placeholder: bool = False
     available: bool = True
+
+
+class SecretMetaOut(BaseModel):
+    """Public metadata of one configured secret; never carries the value itself."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    configured: bool
+    hint: str | None = None
+
+    @field_validator("hint")
+    @classmethod
+    def _hint_shape(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if re.fullmatch(r"\*{4}.{0,4}", value) is None or "\n" in value:
+            raise ValueError("hint 必须匹配 ****xxxx（最多 4 个可见字符）")
+        return value
+
+
+class ConfigOut(BaseModel):
+    """``GET/PUT /api/v1/config``; secrets only expose metadata (API spec §2.2)."""
+
+    values: dict[str, Any]
+    secrets: dict[str, SecretMetaOut]
+    revision: int = Field(ge=0)
+
+
+class ConfigUpdateRequest(BaseModel):
+    """``PUT /api/v1/config``; unknown keys are a 422 (API spec §2.2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_revision: int = Field(ge=0)
+    values: dict[str, Any] | None = None
+    secret_values: dict[str, str] | None = None
+    clear_secrets: list[str] | None = None
+
+
+HTTP_URL_PATTERN = re.compile(
+    r"^https?://[^/\s@?#\x00-\x1f\x7f]+(?:[/?#][^\s\x00-\x1f\x7f]*)?$"
+)
+
+
+def _validate_optional_http_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if len(value) > 4096 or HTTP_URL_PATTERN.fullmatch(value) is None:
+        raise ValueError("base_url 必须是合法的 http/https URL")
+    return value
+
+
+class LlmProbeRequest(BaseModel):
+    """``POST /config/llm/models`` body; both fields optional."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str | None = None
+    api_key: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _url(cls, value: str | None) -> str | None:
+        return _validate_optional_http_url(value)
+
+
+class LlmCheckRequest(LlmProbeRequest):
+    """``POST /config/llm/check`` body; optionally overrides model."""
+
+    model: str | None = None
+
+
+class MaiDetectRegionRequest(BaseModel):
+    """``POST /config/mai/detect-region`` body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str | None = None
+    regions: list[str] | None = None
+
+    @field_validator("regions")
+    @classmethod
+    def _regions(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for region in value:
+            text = region.strip()
+            if not text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+                raise ValueError("regions 含空值或控制字符")
+            cleaned.append(text)
+        return cleaned
+
+
+class TtsShareKeyRequest(BaseModel):
+    """``POST /config/tts/share-key`` body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1)
+    source_key_path: str | None = None
+    api_key: str | None = None
+
+
+class FishAudioParseVoiceRequest(BaseModel):
+    """``POST /config/fish-audio/parse-voice`` body."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    voice_input: str = Field(min_length=1, max_length=2048, pattern=r"^[^\x00-\x1f\x7f]+$")
 
 
 class DeviceSlotOut(BaseModel):

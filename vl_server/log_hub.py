@@ -195,6 +195,21 @@ class LogHub:
 
     # ---- redaction ---------------------------------------------------------
 
+    def update_secrets(self, secrets: Iterable[str]) -> None:
+        """Replace the redaction set (``PUT /config`` may introduce new keys)."""
+        cleaned = tuple(
+            sorted({str(secret) for secret in secrets if secret}, key=len, reverse=True)
+        )
+        pattern = (
+            re.compile("|".join(re.escape(secret) for secret in cleaned))
+            if cleaned
+            else None
+        )
+        with self._lock:
+            self.secrets = cleaned
+            self._max_secret = max((len(secret) for secret in cleaned), default=0)
+            self._pattern = pattern
+
     def redact(self, value: Any) -> Any:
         if not self._pattern:
             return value
@@ -568,6 +583,14 @@ class LogHubRegistry:
     def forget_all(self) -> None:
         with self._lock:
             self._hubs.clear()
+
+    def update_secrets(self, secrets: Iterable[str]) -> None:
+        cleaned = tuple(str(item) for item in secrets if item)
+        with self._lock:
+            self.secrets = cleaned
+            hubs = list(self._hubs.values())
+        for hub in hubs:
+            hub.update_secrets(cleaned)
 
 
 __all__ = [
