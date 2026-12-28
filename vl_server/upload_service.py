@@ -96,6 +96,20 @@ def _ranges_out(ranges: Iterable[Sequence[int]]) -> list[schemas.UploadRangeOut]
     ]
 
 
+def _write_at(fd: int, data: memoryview, offset: int) -> None:
+    """Write all bytes at ``offset``; ``os.pwrite`` is unavailable on Windows."""
+    pwrite = getattr(os, "pwrite", None)
+    written = 0
+    length = len(data)
+    while written < length:
+        position = offset + written
+        if pwrite is not None:
+            written += pwrite(fd, data[written:], position)
+        else:
+            os.lseek(fd, position, os.SEEK_SET)
+            written += os.write(fd, data[written:])
+
+
 def _suffix(name: str) -> str:
     return Path(name).suffix.lower().lstrip(".")
 
@@ -959,14 +973,14 @@ class UploadService:
                 raise ValueError("上传会话目录或 data.part 不允许为符号链接")
             fd = os.open(
                 data_path,
-                os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                os.O_WRONLY
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0),
                 0o600,
             )
             try:
-                written = 0
-                view = memoryview(data)
-                while written < length:
-                    written += os.pwrite(fd, view[written:], offset + written)
+                _write_at(fd, memoryview(data), offset)
                 os.fsync(fd)
             finally:
                 os.close(fd)

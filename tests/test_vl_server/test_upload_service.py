@@ -179,6 +179,47 @@ SRT = (
 ).encode("utf-8")
 
 
+def test_put_chunk_positional_binary_write_without_pwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "pwrite", raising=False)
+    app = _app(tmp_path)
+    client = _client(app)
+    task_id = _create_task(client)["task_id"]
+    payload = (
+        MEDIA
+        + b"\n\r\n" * 700
+        + b"\x1a\n"
+        + bytes(range(256)) * 8
+        + b"\n\x00\x0d\x1a" * 120
+    )
+    chunk_size = 1024
+    init = _init_upload(
+        client,
+        task_id,
+        payload,
+        filename="clip.mp4",
+        kind="media",
+        chunk_size=chunk_size,
+    )
+    upload_id = init["_upload_id"]
+    offsets = list(range(0, len(payload), chunk_size))
+    for offset in reversed(offsets):
+        response = _put(
+            client, task_id, upload_id, payload[offset : offset + chunk_size], offset
+        )
+        assert response.status_code == 200, response.text
+
+    part = next(tmp_path.rglob("data.part")).read_bytes()
+    assert len(part) == len(payload)
+    assert part == payload
+
+    completed = client.post(
+        f"/api/v1/tasks/{task_id}/upload/{upload_id}/complete", headers=AUTH
+    )
+    assert completed.status_code == 200, completed.text
+
+
 def test_out_of_order_chunks_replay_conflict_and_complete(tmp_path: Path) -> None:
     app = _app(tmp_path)
     client = _client(app)
