@@ -29,6 +29,8 @@ from typing import Any
 from urllib import request as urllib_request
 from urllib.parse import urlsplit
 
+from llm_provider_headers import opencode_chat_headers
+
 from . import compat, schemas
 from .auth import VlApiError
 from .settings import (
@@ -523,6 +525,7 @@ class ConfigService:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        headers.update(opencode_chat_headers(url))
         try:
             req = urllib_request.Request(
                 url,
